@@ -66,6 +66,31 @@ export function attacked(b, s, by) {
   return false;
 }
 
+// Squares holding a piece of colour `by` that attacks square s (pins are ignored).
+export function attackers(b, s, by) {
+  const out = [], f = s & 7, r = s >> 3;
+  const at = (ff, rr, t) => { if (!on(ff, rr)) return; const i = rr * 8 + ff, x = b[i]; if (x && colorOf(x) === by && t.includes(x.toLowerCase())) out.push(i); };
+  const pr = by === 'w' ? r - 1 : r + 1;
+  at(f - 1, pr, 'p'); at(f + 1, pr, 'p');
+  N.forEach(([a, c]) => at(f + a, r + c, 'n'));
+  ALL.forEach(([a, c]) => at(f + a, r + c, 'k'));
+  for (const [dirs, t] of [[DIAG, 'bq'], [ORTHO, 'rq']]) {
+    for (const [a, c] of dirs) {
+      let ff = f + a, rr = r + c;
+      while (on(ff, rr)) { if (b[rr * 8 + ff]) { at(ff, rr, t); break; } ff += a; rr += c; }
+    }
+  }
+  return out;
+}
+// Squares a piece on s reaches (attacks or can move to along its lines), for "opens a line".
+export function reach(b, s) {
+  const p = b[s]; if (!p) return [];
+  const t = p.toLowerCase(), f = s & 7, r = s >> 3, out = [];
+  const dirs = t === 'b' ? DIAG : t === 'r' ? ORTHO : t === 'q' ? ALL : null;
+  if (!dirs) return out;
+  for (const [a, c] of dirs) { let ff = f + a, rr = r + c; while (on(ff, rr)) { const i = rr * 8 + ff; out.push(i); if (b[i]) break; ff += a; rr += c; } }
+  return out;
+}
 const kingSq = (p, c) => p.b.indexOf(c === 'w' ? 'K' : 'k');
 export const inCheck = (p) => attacked(p.b, kingSq(p, p.turn), flip(p.turn));
 

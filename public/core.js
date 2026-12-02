@@ -6,7 +6,8 @@ export const keyOf = (sans) => C.key(C.play(sans));
 export const total = (d) => d.white + d.draws + d.black;
 export const score = (d, color) => { const n = total(d); return n ? ((color === 'w' ? d.white : d.black) + d.draws / 2) / n : 0.5; };
 
-export const blank = () => ({ rev: 0, reps: [], cards: {}, notes: {}, log: {}, faced: {}, plans: {} });
+// rating: practice rating against the engine; games: finished games; positions: mistakes to practise; live: a game in progress.
+export const blank = () => ({ rev: 0, reps: [], cards: {}, notes: {}, log: {}, faced: {}, plans: {}, rating: null, games: [], positions: {}, live: null });
 export const newRep = (name, color, start = []) => ({ id: Math.random().toString(36).slice(2, 10), name, color, start, tree: {} });
 
 // A repertoire maps position -> moves in SAN. Your turn holds one move; the opponent's holds many.

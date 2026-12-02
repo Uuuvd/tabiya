@@ -99,44 +99,86 @@ async function theory(sans) {
   return { ...body, url: 'https://en.wikibooks.org/wiki/' + body.title.split('/').map((x) => encodeURIComponent(x.replace(/ /g, '_'))).join('/') };
 }
 
-// Stockfish, one long-lived process.
-let sf = null, engineMissing = false;
-function engine() {
-  if (sf || engineMissing) return sf;
-  const child = spawn(process.env.STOCKFISH || 'stockfish', [], { stdio: ['pipe', 'pipe', 'ignore'] });
-  const me = { child, buf: '', on: null, fail: null };
-  const gone = (missing) => { if (missing) engineMissing = true; if (sf === me) sf = null; me.fail?.(new Error('engine stopped')); };
-  child.on('error', () => gone(true));
-  child.on('exit', () => gone(false));
-  child.stdin.on('error', () => {});
-  child.stdout.on('data', (d) => {
-    me.buf += d;
-    const lines = me.buf.split('\n'); me.buf = lines.pop();
-    lines.forEach((l) => me.on?.(l.trim()));
-  });
-  child.stdin.write('uci\nsetoption name Hash value 64\nisready\n');
-  return (sf = me);
-}
-const evaluate = (fen) => cached('eval', fen, () => engineLane(() => new Promise((ok, no) => {
-  const e = engine();
-  if (!e) return no(Object.assign(new Error('Stockfish is not installed.'), { status: 501 }));
-  const t = setTimeout(() => { e.child.kill(); no(Object.assign(new Error('Stockfish took too long.'), { status: 504 })); }, 8000);
-  let last = null;
-  e.fail = (x) => { clearTimeout(t); no(Object.assign(x, { status: 501 })); };
-  e.on = (l) => {
-    const m = l.match(/^info .*\bdepth (\d+) .*score (cp|mate) (-?\d+)(?! (?:lower|upper)bound).* pv (.+)$/);
-    if (m) last = { depth: +m[1], [m[2]]: +m[3], pv: m[4].split(' ').slice(0, 8) };
-    if (l.startsWith('bestmove')) { clearTimeout(t); e.on = e.fail = null; ok({ ...(last || { cp: 0, pv: [] }), best: l.split(' ')[1] }); }
+// Stockfish. Two long-lived processes, so the opponent's strength limits never touch analysis.
+function makeEngine(setup) {
+  let cur = null, missing = false;
+  const queue = lane(0);
+  const get = () => {
+    if (cur || missing) return cur;
+    const child = spawn(process.env.STOCKFISH || 'stockfish', [], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const me = { child, buf: '', on: null, fail: null };
+    const gone = (isMissing) => { if (isMissing) missing = true; if (cur === me) cur = null; me.fail?.(new Error('Stockfish stopped.')); };
+    child.on('error', () => gone(true));
+    child.on('exit', () => gone(false));
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', (d) => {
+      me.buf += d;
+      const lines = me.buf.split('\n'); me.buf = lines.pop();
+      lines.forEach((l) => me.on?.(l.trim()));
+    });
+    child.stdin.write(`uci\n${setup}isready\n`);
+    return (cur = me);
   };
-  e.child.stdin.write(`position fen ${fen}\ngo depth 18 movetime 1200\n`);
-})));
+  // One search: returns the deepest score and line for each of the top `lines` moves.
+  const search = (fen, { prep = '', go, lines = 1, limit = 9000 }) => queue(() => new Promise((ok, no) => {
+    const e = get();
+    if (!e) return no(Object.assign(new Error('Stockfish is not installed.'), { status: 501 }));
+    const t = setTimeout(() => { e.child.kill(); no(Object.assign(new Error('Stockfish took too long.'), { status: 504 })); }, limit);
+    const byDepth = new Map(); // depth -> (line number -> line), so all lines come from one finished depth
+    e.fail = (x) => { clearTimeout(t); no(Object.assign(x, { status: 501 })); };
+    e.on = (l) => {
+      const m = l.match(/^info .*\bdepth (\d+) .*\bscore (cp|mate) (-?\d+)(?! (?:lower|upper)bound).* pv (.+)$/);
+      if (m) { const d = +m[1]; if (!byDepth.has(d)) byDepth.set(d, new Map()); byDepth.get(d).set(+(l.match(/\bmultipv (\d+)/)?.[1] || 1), { depth: d, [m[2]]: +m[3], pv: m[4].split(' ').slice(0, 10) }); }
+      if (l.startsWith('bestmove')) {
+        clearTimeout(t); e.on = e.fail = null;
+        const mv = l.split(' ')[1];
+        const depths = [...byDepth.keys()].sort((a, b) => b - a);
+        const full = depths.find((d) => byDepth.get(d).size >= lines) ?? depths[0];
+        const got = full == null ? [] : [...byDepth.get(full).entries()].sort((a, b) => a[0] - b[0]).map((x) => x[1]).slice(0, lines);
+        ok({ best: mv && mv !== '(none)' ? mv : null, lines: got });
+      }
+    };
+    e.child.stdin.write(`${prep}setoption name MultiPV value ${lines}\nposition fen ${fen}\n${go}\n`);
+  }));
+  return { search, kill: () => cur?.child.kill() };
+}
+const analyst = makeEngine('setoption name Hash value 64\n');
+const opponent = makeEngine('setoption name Hash value 16\n');
 
+// Full-strength evaluation, the shape the meter and Study already use.
+const evaluate = (fen) => cached('eval', fen, async () => {
+  const r = await analyst.search(fen, { go: 'go depth 18 movetime 1200' });
+  return { ...(r.lines[0] || { cp: 0, pv: [] }), best: r.best };
+});
+// Top lines for the coach and for reviews. "fast" is for scanning a whole game.
+const analyse = (fen, lines, fast) => cached(`analyse${lines}${fast ? 'f' : ''}`, fen, () =>
+  analyst.search(fen, { lines, go: fast ? 'go depth 13 movetime 450' : 'go depth 18 movetime 1500' }));
+
+// How the opponent is held back. From 1320 Stockfish has a calibrated Elo setting; below that it only has
+// "Skill Level", so a shallow search and a low skill stand in for weaker play. Those levels are approximate.
+// Opponent strength. From 1320 Stockfish limits itself (UCI_Elo). Below that it plays with a low Skill Level
+// and a shallow search, as Lichess's weakest Stockfish levels do (skill 0 at depth 1 is about 800); under 900
+// it also sometimes picks one of its weaker candidate moves, so a 400 opponent really does blunder.
+export function strength(elo) {
+  if (elo >= 1320) return { prep: `setoption name UCI_LimitStrength value true\nsetoption name UCI_Elo value ${elo}\nsetoption name Skill Level value 20\n`, go: 'go movetime 700', lines: 1 };
+  const skill = Math.max(0, Math.min(5, Math.round((elo - 800) / 100)));
+  const depth = Math.max(1, Math.min(3, Math.round((elo - 500) / 300)));
+  return { prep: `setoption name UCI_LimitStrength value false\nsetoption name Skill Level value ${skill}\n`, go: `go depth ${depth} movetime 300`, lines: elo < 900 ? 5 : 1, wild: elo < 900 ? (900 - elo) / 1000 : 0 };
+}
+export function engineMove(fen, elo, rng = Math.random) {
+  const { wild, ...how } = strength(elo);
+  return opponent.search(fen, how).then((r) => {
+    const others = r.lines.slice(1).filter((l) => l.pv?.[0]);
+    return { best: wild && others.length && rng() < wild ? others[Math.floor(rng() * others.length)].pv[0] : r.best };
+  });
+}
 const TYPES = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml' };
 const send = (res, code, body, type = 'application/json') => {
   res.writeHead(code, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
   res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body));
 };
 const bad = (m) => Object.assign(new Error(m), { status: 400 });
+const intIn = (v, lo, hi, what) => { const n = Number(v); if (!Number.isInteger(n) || n < lo || n > hi) throw bad(`${what} must be a whole number from ${lo} to ${hi}`); return n; };
 async function readBody(req) {
   let s = '';
   for await (const c of req) { s += c; if (s.length > 2e7) throw bad('Too large'); }
@@ -153,6 +195,14 @@ const server = http.createServer(async (req, res) => {
     switch (`${req.method} ${url.pathname}`) {
       case 'GET /api/masters': return send(res, 200, await masters(fen()));
       case 'GET /api/eval': return send(res, 200, await evaluate(fen()));
+      case 'GET /api/analyse': {
+        const f = fen(), lines = intIn(url.searchParams.get('lines') || '1', 1, 3, 'lines');
+        return send(res, 200, await analyse(f, lines, url.searchParams.get('fast') === '1'));
+      }
+      case 'GET /api/move': {
+        const f = fen(), elo = intIn(url.searchParams.get('elo'), 400, 3190, 'elo');
+        return send(res, 200, await engineMove(f, elo));
+      }
       case 'GET /api/theory': {
         const ms = (url.searchParams.get('moves') || '').split(',').filter(Boolean);
         if (ms.length > 40 || !ms.every((m) => MOVES_RE.test(m))) throw bad('Bad moves');
@@ -187,7 +237,10 @@ const server = http.createServer(async (req, res) => {
     send(res, e.status || 500, { error: e.message });
   }
 });
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) start();
+function start() {
 server.on('error', (e) => { console.error(e.code === 'EADDRINUSE' ? `Tabiya is already running at http://localhost:${PORT}` : e.message); process.exit(1); });
 server.listen(PORT, '127.0.0.1', () => console.log(`Tabiya is running at http://localhost:${PORT}`));
-process.on('exit', () => sf?.child.kill());
+process.on('exit', () => { analyst.kill(); opponent.kill(); });
 for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => process.exit(0));
+}

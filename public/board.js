@@ -73,7 +73,9 @@ export class Board {
       const [x, y] = this.xy(s), dark = ((s & 7) + (s >> 3)) % 2 === 0;
       g.append(el('rect', { x, y, width: 100, height: 100, class: dark ? 'dk' : 'lt' }));
       if (this.last && (s === this.last.from || s === this.last.to)) g.append(el('rect', { x, y, width: 100, height: 100, class: 'last' }));
+      // Marks are squares (highlighted like a selection) or { s, cls } for coloured rings: 'danger' (your loose piece), 'target' (theirs).
       if (s === this.sel || this.marks.includes(s)) g.append(el('rect', { x: x + 4, y: y + 4, width: 92, height: 92, class: 'sel' }));
+      for (const k of this.marks) if (k?.s === s) g.append(el('circle', { cx: x + 50, cy: y + 50, r: 44, class: `mk ${k.cls}` }));
       const t = (cls, tx, ty, str) => { const n = el('text', { x: tx, y: ty, class: `co ${cls}`, 'text-anchor': tx % 100 > 50 ? 'end' : 'start' }); n.textContent = str; g.append(n); };
       if (y === 700) t(dark ? 'ondk' : 'onlt', x + 92, y + 94, 'abcdefgh'[s & 7]);
       if (x === 0) t(dark ? 'ondk' : 'onlt', x + 8, y + 22, (s >> 3) + 1);
