@@ -99,3 +99,70 @@ test('grow answers a common sidestep before running one line deep', async () => 
   const root = r.tree[K.keyOf([])];
   assert.equal(root.length, 2);
 });
+test('play mode: replies change from game to game and still favour common moves', () => {
+  const r = rep('w', 'e4 e5 Nf3', 'e4 c5 Nf3'), s = K.blank(), p = C.play(['e4']);
+  const rows = K.table(p, db(mv('e5', 500), mv('c5', 400), mv('e6', 90), mv('a6', 10)));
+  const first = { e5: 0, c5: 0, e6: 0, a6: 0 };
+  for (let i = 0; i < 1000; i++) first[K.chooseReply(s, r, p, rows, { rng: () => (i + 0.5) / 1000 })]++;
+  assert.equal(first.a6, 0); // 1%: too rare to spend a game on
+  assert.ok(first.e5 > first.e6);
+  const order = [];
+  let seed = 7; const rng = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 12; i++) { const m = K.chooseReply(s, r, p, rows, { rng }); K.markFaced(s, r, p, m); order.push(m); }
+  assert.deepEqual([...new Set(order)].sort(), ['c5', 'e5', 'e6']);
+});
+test('play mode: prepared-only stays inside your lines, and a missed answer comes back more', () => {
+  const r = rep('w', 'e4 e5 Nf3', 'e4 c5 Nf3'), s = K.blank(), p = C.play(['e4']);
+  const rows = K.table(p, db(mv('e6', 800), mv('e5', 100), mv('c5', 100)));
+  for (let i = 0; i < 50; i++) assert.notEqual(K.chooseReply(s, r, p, rows, { prepared: true, rng: () => i / 50 }), 'e6');
+  K.cardsOf(r).forEach((c) => K.record(s, c, c.path[1] !== 'c5'));
+  let n = 0; for (let i = 0; i < 100; i++) if (K.chooseReply(s, r, p, rows, { prepared: true, rng: () => (i + 0.5) / 100 }) === 'c5') n++;
+  assert.ok(n > 60, `${n}`);
+  assert.equal(K.chooseReply(s, rep('w', 'd4'), C.play(['d4']), []), null);
+});
+test('help fades as a card matures', () => {
+  assert.equal(K.helpLevel(null), 'teach');
+  let c = K.grade(null, false); assert.equal(K.helpLevel(c), 'hint');
+  c = K.grade(null, true); assert.equal(K.helpLevel(c), 'cue');
+  c = K.grade(c, true, c.due); c = K.grade(c, true, c.due); assert.equal(K.helpLevel(c), 'none');
+});
+test('a plan card appears only once the whole line is learned', () => {
+  const r = rep('w', 'e4 e5 Nf3 Nc6 Bc4', 'e4 c5 Nf3'), s = K.blank();
+  assert.equal(K.planCards(s, r).length, 0);
+  K.cardsOf(r).filter((c) => c.san !== 'Nf3' || c.path[1] === 'e5').forEach((c) => K.record(s, c, true));
+  assert.deepEqual(K.planCards(s, r).map((c) => c.path.join(' ')), ['e4 e5 Nf3 Nc6 Bc4']);
+  K.record(s, K.planCards(s, r)[0], true);
+  assert.equal(K.duePlans(s, [r]).length, 0);
+  assert.equal(K.duePlans(s, [r], Date.now() + 2 * K.DAY).length, 1);
+  assert.equal(K.due(s, [r], Date.now() + 2 * K.DAY).filter((c) => c.san === 'plan').length, 0);
+});
+test('plan reading: castling, pawn breaks, piece routes, trades', () => {
+  // Italian: after 4...Nf6 the main line has c3, d3, O-O, Re1, Nbd2-f1-g3, and d4 as the break.
+  const start = C.play(['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'c3', 'Nf6']);
+  const d = K.describe(start, ['d3', 'd6', 'O-O', 'O-O', 'Re1', 'a6', 'Nbd2', 'Ba7', 'Nf1', 'h6', 'Ng3', 'Re8', 'd4', 'exd4', 'cxd4', 'Bg4', 'Bxa6', 'bxa6'], 8);
+  assert.deepEqual(d.castle.w, { side: 'short', label: '6. O-O' });
+  assert.deepEqual(d.castle.b, { side: 'short', label: '6… O-O' });
+  assert.deepEqual(d.breaks.w, ['11. d4', '12. cxd4']);
+  assert.deepEqual(d.breaks.b, ['11… exd4']);
+  assert.ok(d.routes.w.includes('Knight b1–d2–f1–g3'), d.routes.w.join());
+  assert.ok(d.routes.w.some((x) => x.startsWith('Rook h1–f1–e1')), d.routes.w.join());
+  assert.deepEqual(d.trades.map((x) => `${x.label} ${x.text}`), ['13… bxa6 pawn takes bishop']); // pawn grabs are not trades
+  assert.equal(K.numberedFrom(8, ['d3', 'd6']), '5. d3 d6');
+  assert.equal(K.numberedFrom(9, ['d6', 'O-O']), '5… d6 6. O-O');
+});
+test('plan reading notices a piece trade and an earlier castle', () => {
+  const start = C.play(['e4', 'e5', 'Nf3', 'Nc6', 'Bb5', 'a6', 'Bxc6', 'dxc6', 'O-O']);
+  const d = K.describe(start, ['f6', 'd4', 'Bg4', 'dxe5', 'Qxd1', 'Rxd1'], 9);
+  assert.deepEqual(d.castle.w, { side: 'short', done: true });
+  assert.deepEqual(d.trades.map((x) => `${x.label} ${x.text}`), ['7… Qxd1 queen takes queen', '8. Rxd1 rook takes queen']);
+});
+test('planFrom follows the most played moves until the games run out', async () => {
+  const pl = await K.planFrom(['e4'], async (p) => { const l = C.legal(p); return p.full > 3 ? db() : db(mv(C.san(p, l[0]), 100), mv(C.san(p, l[1]), 50)); });
+  assert.equal(pl.cont.length, 5); assert.equal(pl.games, 150);
+});
+test('lines that transpose into the same final position share one plan card', () => {
+  const r = rep('b', 'd4 Nf6 c4 e6 Nf3 d5', 'd4 Nf6 Nf3 e6 c4 d5'), s = K.blank();
+  K.cardsOf(r).forEach((c) => K.record(s, c, true));
+  assert.equal(K.leaves(r).length, 2);
+  assert.equal(K.planCards(s, r).length, 1);
+});

@@ -10,11 +10,19 @@ The aim is to reach a middlegame you understand, with time left on the clock. Me
 
 **Start narrow.** Build one opening as White, one answer to 1. e4 and one to 1. d4. Choose 10 or 20 moves each. Add depth only where your games go there.
 
-**A 15-minute day**
+**A 15-minute day: press "Start today’s session"**
 
-1. *Review (5 min).* Clear the due moves in Train first. Skipping days is what breaks spaced repetition.
-2. *Learn (5 min).* One new line, at most four new moves. Read "The idea" before you play each move, and say why it is played.
-3. *Spar (5 min).* One game against master replies. Note the move where you first had to think.
+The Today tab runs everything in one flow, so practice and theory stay together:
+
+1. *Warm up.* Your due moves, in their positions.
+2. *New idea.* One new line, at most four new moves. Each comes with an arrow, how often masters play it, and the idea behind it. Say why the move is played before you play it.
+3. *Play it.* The same line from memory as a game, then a second game where your opponent varies among the replies you have prepared, favouring the ones you know least.
+4. *Plan.* Where your line ends, see how masters continue: where each side castles, the pawn breaks, the piece routes and typical trades. Write the plan in your own words. A day or two later you are asked to recall it before you see it again.
+5. *Fix misses.* Anything you got wrong comes back once more before you finish.
+
+Help fades for each position on its own: arrow and full explanation while it is new, a marked piece after a miss, help only on request while you are learning it, and nothing once it is solid.
+
+Play, Train and Spar are still there for extra practice: Play for longer games against changing replies, Spar to test yourself with no help at all.
 
 **After every real game**
 

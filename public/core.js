@@ -6,7 +6,7 @@ export const keyOf = (sans) => C.key(C.play(sans));
 export const total = (d) => d.white + d.draws + d.black;
 export const score = (d, color) => { const n = total(d); return n ? ((color === 'w' ? d.white : d.black) + d.draws / 2) / n : 0.5; };
 
-export const blank = () => ({ rev: 0, reps: [], cards: {}, notes: {}, log: {} });
+export const blank = () => ({ rev: 0, reps: [], cards: {}, notes: {}, log: {}, faced: {}, plans: {} });
 export const newRep = (name, color, start = []) => ({ id: Math.random().toString(36).slice(2, 10), name, color, start, tree: {} });
 
 // A repertoire maps position -> moves in SAN. Your turn holds one move; the opponent's holds many.
@@ -184,6 +184,31 @@ export async function gaps(rep, fetchDb, { limit = 8, budget = 40, minProb = 0.0
   return out.sort((a, b) => b.prob - a.prob).slice(0, limit);
 }
 
+/* ---- play mode ---- */
+// Chooses the opponent's reply. Common master moves come up more, but every time you face a reply
+// it becomes less likely, and replies whose answer you are shaky on become more likely.
+export function chooseReply(state, rep, pos, rows, { prepared = false, rng = Math.random } = {}) {
+  const key = C.key(pos), have = rep.tree[key] || [], faced = state.faced?.[`${rep.id}|${key}`] || {};
+  const all = rows.filter((r) => r.share >= 0.03 || have.includes(r.san)).map((r) => ({ san: r.san, share: Math.max(r.share, 0.02) }));
+  for (const s of have) if (!all.some((r) => r.san === s)) all.push({ san: s, share: 0.02 });
+  let pool = prepared ? all.filter((r) => have.includes(r.san)) : all;
+  if (!pool.length) pool = all;
+  if (!pool.length) return null;
+  const weigh = (r) => {
+    const next = C.make(pos, C.bySan(pos, r.san)), ans = rep.tree[C.key(next)]?.[0];
+    const card = ans && getCard(state, { id: `${rep.id}|${C.key(next)}`, san: ans });
+    const need = ans && (!card || card.reps === 0) ? 2 : card?.due <= Date.now() ? 1.6 : 1;
+    return (Math.sqrt(r.share) * need) / (1 + (faced[r.san] || 0)) ** 1.5;
+  };
+  const ws = pool.map(weigh);
+  let x = rng() * ws.reduce((a, b) => a + b, 0);
+  return (pool.find((_, i) => (x -= ws[i]) <= 0) || pool[pool.length - 1]).san;
+}
+export function markFaced(state, rep, pos, san) {
+  const f = ((state.faced ||= {})[`${rep.id}|${C.key(pos)}`] ||= {});
+  f[san] = (f[san] || 0) + 1;
+}
+
 /* ---- lines ---- */
 export function leaves(rep) {
   const out = [];
@@ -212,6 +237,81 @@ export function nextLine(state, rep, cap = 4) {
   return best;
 }
 export const numbered = (sans) => sans.map((s, i) => (i % 2 ? s : `${i / 2 + 1}. ${s}`)).join(' ');
+
+// Numbers moves that start partway through a game; `n` is how many plies came before.
+export const numberedFrom = (n, sans) => sans.map((s, i) => { const k = n + i; return k % 2 ? (i ? s : `${(k - 1) / 2 + 1}… ${s}`) : `${k / 2 + 1}. ${s}`; }).join(' ');
+
+/* ---- fading help ---- */
+// How much help a position gets. It fades as the card matures:
+// teach (arrow and full idea) → hint (piece marked, idea after) → cue (help on request, one line after) → none.
+export function helpLevel(c) {
+  if (!c) return 'teach';
+  if (c.reps === 0) return 'hint';
+  if (c.reps < 3) return 'cue';
+  return 'none';
+}
+
+/* ---- plans ---- */
+// A plan card belongs to the end of a line, once every move on the way has been learned.
+export const planCard = (rep, path) => ({ id: `${rep.id}|plan|${keyOf(path)}`, rep, key: keyOf(path), path, san: 'plan' });
+export function planCards(state, rep) {
+  const learned = new Set(cardsOf(rep).filter((c) => getCard(state, c)).map((c) => c.key));
+  return leaves(rep).filter((l) => {
+    let p = C.parse(C.START);
+    for (const s of l) { if (p.turn === rep.color && !learned.has(C.key(p))) return false; p = C.make(p, C.bySan(p, s)); }
+    return true;
+  }).map((l) => planCard(rep, l)).filter((c, i, all) => all.findIndex((x) => x.key === c.key) === i); // transposed lines share one plan
+}
+export const duePlans = (state, reps, now = Date.now()) => reps.flatMap((r) => planCards(state, r))
+  .filter((c) => { const s = getCard(state, c); return s && s.due <= now; });
+
+const PIECE = { n: 'Knight', b: 'Bishop', r: 'Rook', q: 'Queen', k: 'King', p: 'Pawn' };
+// Follows the most played master move from the end of a line, then reads the plan out of it.
+export async function planFrom(path, fetchDb, { plies = 14, minGames = 30 } = {}) {
+  const start = C.play(path), cont = [];
+  let p = start, games = 0;
+  for (let i = 0; i < plies; i++) {
+    const db = await fetchDb(p), n = total(db);
+    if (n < minGames) break;
+    if (!i) games = n;
+    const row = table(p, db)[0];
+    if (!row) break;
+    cont.push(row.san); p = C.make(p, row.m);
+  }
+  return { games, cont, ...describe(start, cont, path.length) };
+}
+export function describe(start, cont, offset = 0) {
+  const out = { breaks: { w: [], b: [] }, castle: { w: null, b: null }, routes: { w: [], b: [] }, trades: [] };
+  for (const c of ['w', 'b']) {
+    const k = start.b.indexOf(c === 'w' ? 'K' : 'k'), f = k & 7;
+    if ((k >> 3) === (c === 'w' ? 0 : 7) && (f === 6 || f === 2)) out.castle[c] = { side: f === 6 ? 'short' : 'long', done: true };
+  }
+  const where = new Map();
+  let p = start;
+  cont.forEach((s, i) => {
+    const m = C.bySan(p, s), c = p.turn, label = numberedFrom(offset + i, [s]);
+    const took = m.ep ? 'p' : p.b[m.to]?.toLowerCase();
+    const route = where.get(m.from) || { piece: m.piece, color: c, squares: [m.from] };
+    where.delete(m.from); where.delete(m.to);
+    route.squares.push(m.to); where.set(m.to, route);
+    if (m.castle) {
+      out.castle[c] = { side: m.castle === 'K' ? 'short' : 'long', label };
+      const rook = m.castle === 'K' ? [m.from + 3, m.from + 1] : [m.from - 4, m.from - 1];
+      const r = where.get(rook[0]) || { piece: 'r', color: c, squares: [rook[0]] };
+      where.delete(rook[0]); r.squares.push(rook[1]); where.set(rook[1], r);
+    }
+    const q = C.make(p, m);
+    if (m.piece === 'p' && out.breaks[c].length < 2) {
+      const d = c === 'w' ? 8 : -8, enemy = c === 'w' ? 'p' : 'P';
+      const contact = [-1, 1].some((df) => { const f = (m.to & 7) + df, s2 = m.to + d + df; return f >= 0 && f < 8 && q.b[s2] === enemy; });
+      if (took === 'p' || contact) out.breaks[c].push(label);
+    }
+    if (took && took !== 'p' && out.trades.length < 3) out.trades.push({ label, text: `${PIECE[m.piece].toLowerCase()} takes ${PIECE[took].toLowerCase()}` });
+    p = q;
+  });
+  for (const r of where.values()) if (r.squares.length >= 3 && r.piece !== 'p' && r.piece !== 'k') out.routes[r.color].push(`${PIECE[r.piece]} ${r.squares.map(C.name).join('–')}`);
+  return out;
+}
 
 /* ---- PGN ---- */
 export const toPgn = (rep) => leaves(rep).map((l, i) => `[Event "${rep.name.replace(/["\\]/g, '')}"]\n[Round "${i + 1}"]\n[Result "*"]\n\n${numbered(l)} *\n`).join('\n');

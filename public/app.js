@@ -46,7 +46,7 @@ const theory = (path) => api('theory', { moves: path.map(clean).join(',') });
 async function evalWhite(pos) {
   const e = await api('eval', { fen: normal(pos) });
   const v = e.mate != null ? (e.mate > 0 ? 10000 - e.mate : -10000 - e.mate) : e.cp;
-  return { cp: pos.turn === 'w' ? v : -v, best: e.best, pv: e.pv, pos };
+  return { cp: pos.turn === 'w' ? v : -v, mate: e.mate, depth: e.depth, best: e.best, pv: e.pv, pos };
 }
 const showEval = (cp) => (Math.abs(cp) > 9000 ? `mate in ${10000 - Math.abs(cp)} for ${cp > 0 ? 'White' : 'Black'}` : `${cp >= 0 ? '+' : '−'}${Math.abs(cp / 100).toFixed(2)}`);
 function lineSan(pos, ucis, n = 5) {
@@ -124,6 +124,25 @@ async function fillTheory(box, path, t, open = true) {
         h('p', { class: 'small soft' }, 'From ', h('a', { href: x.url, target: '_blank', rel: 'noopener', style: 'color:inherit' }, 'Wikibooks, Chess Opening Theory'), ', CC BY-SA.'))));
   } catch { /* theory is a bonus: the trainer works without it */ }
 }
+// Holds the game until you have read the explanation. Enter, Space or → also continue.
+// The "Pause after explanations" switch on each training screen turns it off and on.
+const pauseSwitch = () => h('label', { class: 'small soft', title: 'When off, the game moves on by itself. Explanations still appear.' },
+  h('input', { type: 'checkbox', id: 'pause', checked: state.prefs?.pause !== false, onchange: (e) => { state.prefs = { ...state.prefs, pause: e.target.checked }; save(); } }), 'Pause after explanations');
+function pauseToRead(row, t) {
+  if (state.prefs?.pause === false) return wait(500);
+  return new Promise((res) => {
+    const done = () => { document.removeEventListener('keydown', key); row.replaceChildren(); res(); };
+    const key = (e) => {
+      if (!alive(t) || !row.isConnected) return document.removeEventListener('keydown', key);
+      if (/INPUT|TEXTAREA|SELECT|BUTTON|SUMMARY|A/.test(e.target.tagName) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (['Enter', ' ', 'ArrowRight'].includes(e.key)) { e.preventDefault(); done(); }
+    };
+    document.addEventListener('keydown', key);
+    const next = h('button', { class: 'main', onclick: done }, 'Next move →');
+    row.replaceChildren(next, h('span', { class: 'small soft' }, 'or press Enter'));
+    next.focus({ preventScroll: true });
+  });
+}
 function noteBox(key) {
   const a = h('textarea', { id: 'note', placeholder: 'Why this move? Your note appears whenever you miss it.', 'aria-label': 'Your note on this position', value: state.notes[key] || '' });
   a.addEventListener('change', () => { if (a.value.trim()) state.notes[key] = a.value.trim(); else delete state.notes[key]; save(); });
@@ -134,10 +153,70 @@ function bar(n) {
     ['solid', 'learning', 'shaky', 'new'].map((k) => h('i', { class: k, style: `width:${(n[k] / (n.total || 1)) * 100}%` })));
 }
 function playArea(onMove, flip) {
-  const host = h('div'), under = h('div', { class: 'stack' }), panel = h('div', { class: 'stack', style: 'gap:20px' });
-  $('main').replaceChildren(h('div', { class: 'play' }, h('div', { class: 'boardcol' }, host, under), panel));
+  const host = h('div'), under = h('div', { class: 'stack' }), panel = h('div', { class: 'stack', style: 'gap:20px' }), meter = engineMeter();
+  $('main').replaceChildren(h('div', { class: 'play' }, h('div', { class: 'boardcol' }, h('div', { class: 'boardwrap' }, meter.el, host), under), panel));
   const b = new Board(host, onMove); b.flip = flip;
+  // The meter follows whatever the board shows.
+  const set = b.set.bind(b);
+  b.set = (o) => { set(o); meter.update(b.pos, b.flip); };
   return { b, under, panel };
+}
+
+/* ---- engine meter ---- */
+// White's winning chance from centipawns, the usual logistic curve for engine bars.
+const whiteShare = (cp) => 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * cp)) - 1);
+let meterOff = false; // set once Stockfish turns out to be missing, so the meter stops asking
+function engineMeter() {
+  const fill = h('div', { class: 'meter-fill' }), num = h('span', { class: 'meter-num' });
+  const bar = h('div', { class: 'meter-bar', role: 'meter', 'aria-label': 'Engine evaluation', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': '50' }, fill, num);
+  const fold = h('button', { class: 'meter-fold', type: 'button' }), label = h('span', { class: 'meter-label', 'aria-hidden': 'true' }, 'Engine');
+  const el = h('div', { class: 'meter' }, fold, bar, label);
+  let open = state.prefs?.meter !== false, at = null, timer = 0, seq = 0;
+  const paint = () => {
+    el.classList.toggle('folded', !open);
+    fold.textContent = open ? '‹' : '›';
+    const say = open ? 'Fold the engine meter' : 'Show the engine meter';
+    fold.setAttribute('aria-expanded', String(open)); fold.setAttribute('aria-label', say); fold.title = say;
+  };
+  fold.addEventListener('click', () => { open = !open; state.prefs = { ...state.prefs, meter: open }; save(); paint(); if (open && at) update(at.pos, at.flip, true); });
+  label.addEventListener('click', () => fold.click());
+  function draw(share, text, tip, flip) {
+    const white = share >= 50;
+    fill.style.height = `${share}%`;
+    num.textContent = text;
+    // The number sits at the end of the side that is ahead, on that side's colour.
+    num.className = `meter-num ${white ? 'on-w' : 'on-b'} ${white !== flip ? 'low' : 'high'}`;
+    bar.setAttribute('aria-valuenow', String(Math.round(share)));
+    bar.setAttribute('aria-valuetext', tip); bar.title = tip;
+  }
+  function update(pos, flip, now) {
+    at = { pos, flip };
+    el.classList.toggle('flip', !!flip);
+    if (!open) return;
+    clearTimeout(timer);
+    const me = ++seq;
+    if (!C.legal(pos).length) {
+      const mated = C.inCheck(pos), winner = pos.turn === 'w' ? 'Black' : 'White';
+      return draw(mated ? (winner === 'White' ? 100 : 0) : 50, mated ? '#' : '½', mated ? `Checkmate: ${winner} wins` : 'Stalemate: a draw', flip);
+    }
+    if (meterOff) return draw(50, '', 'Stockfish is not installed, so the engine meter is off.', flip);
+    el.classList.add('busy');
+    timer = setTimeout(async () => {
+      try {
+        const e = await evalWhite(pos);
+        if (me !== seq) return;
+        const mate = e.mate != null, n = mate ? Math.abs(e.mate) : 0, whiteMates = mate && e.cp > 0;
+        draw(mate ? (whiteMates ? 100 : 0) : whiteShare(e.cp), mate ? `M${n}` : (Math.abs(e.cp) >= 1000 ? (e.cp > 0 ? '+' : '−') + Math.round(Math.abs(e.cp) / 100) : (e.cp >= 0 ? '+' : '−') + Math.abs(e.cp / 100).toFixed(1)),
+          `Stockfish, depth ${e.depth || '?'}: ${mate ? `mate in ${n} for ${whiteMates ? 'White' : 'Black'}` : `${showEval(e.cp)} (${Math.abs(e.cp) < 30 ? 'about level' : `${e.cp > 0 ? 'White' : 'Black'} is ${Math.abs(e.cp) < 100 ? 'slightly better' : Math.abs(e.cp) < 250 ? 'better' : 'winning'}`})`}`, flip);
+      } catch (x) {
+        if (me !== seq) return;
+        if (x.status === 501) meterOff = true;
+        draw(50, '', x.status === 501 ? 'Stockfish is not installed, so the engine meter is off.' : `No evaluation: ${x.message}`, flip);
+      } finally { if (me === seq) el.classList.remove('busy'); }
+    }, now ? 0 : 280); // wait for the board to settle so quick replays do not queue the engine
+  }
+  paint();
+  return { el, update };
 }
 
 /* ---- builder ---- */
@@ -202,8 +281,9 @@ function home() {
         h('h1', {}, due ? `${plural(due, 'move')} to review` : fresh ? 'Ready for new moves' : 'All caught up'),
         h('p', { class: 'soft' }, [due ? '' : 'Nothing is due right now. ', fresh ? `${plural(fresh, 'move')} still to learn. ` : '', K.streak(state.log) ? `${plural(K.streak(state.log), 'day')} in a row.` : ''].join(''))),
       h('div', { class: 'row' },
-        h('button', { class: due ? 'main' : '', disabled: !due, onclick: () => startTrain('review', null) }, 'Review due moves'),
-        h('button', { class: due ? '' : 'main', disabled: !fresh, onclick: () => { const r = [rep(), ...state.reps].find((x) => K.fresh(state, [x]).length); startTrain('learn', r.id); } }, 'Learn new moves')))
+        h('button', { class: 'main', onclick: () => { location.hash = 'today'; } }, 'Start today’s session'),
+        h('button', { disabled: !due, onclick: () => startTrain('review', null) }, 'Review due moves'),
+        h('button', { disabled: !fresh, onclick: () => { const r = [rep(), ...state.reps].find((x) => K.fresh(state, [x]).length); startTrain('learn', r.id); } }, 'Learn new moves')))
     : h('section', { class: 'stack tight' }, h('h1', {}, 'Build your first repertoire'),
         h('p', { class: 'soft', style: 'max-width:65ch' }, 'Pick an opening. Tabiya reads the Lichess Masters database, finds the replies you will meet most often, and gives you one answer to each. Then it drills them until they stick.'));
 
@@ -215,6 +295,7 @@ function home() {
         h('div', {}, h('h3', {}, r.name), h('p', { class: 'small soft' }, `${side(r.color)} · ${plural(n.total, 'move')}${n.due ? ` · ${n.due} due` : ''}`)),
         bar(n),
         h('div', { class: 'row' },
+          h('button', { disabled: !n.total, onclick: () => { active = r.id; location.hash = 'play'; } }, 'Play'),
           h('button', { disabled: !n.due, onclick: () => startTrain('review', r.id) }, 'Review'),
           h('button', { disabled: !n.new, onclick: () => startTrain('learn', r.id) }, 'Learn'),
           h('button', { onclick: () => { active = r.id; study.path = r.start.slice(); study.full = r.start.slice(); location.hash = 'study'; } }, 'Study'),
@@ -344,7 +425,8 @@ function trainView() {
   const { b, under, panel } = playArea((m) => answer(m), false);
   const says = h('div', { class: 'says' }), th = h('div'), count = h('p', { class: 'soft' }), prog = h('progress', { max: s.steps.length, value: 0, 'aria-label': 'Session progress' });
   const hintBtn = h('button', { onclick: () => hint() }, 'Show me the piece'), tellBtn = h('button', { onclick: () => miss(null) }, 'Show me the move');
-  panel.replaceChildren(h('div', { class: 'stack tight' }, count, prog), says, h('div', { class: 'row' }, hintBtn, tellBtn), th);
+  const go = h('div', { class: 'row' });
+  panel.replaceChildren(h('div', { class: 'stack tight' }, count, prog), says, h('div', { class: 'row' }, hintBtn, tellBtn), go, th, h('div', {}, pauseSwitch()));
   const want = () => C.bySan(pos, step.card.san);
   const show = (extra = {}) => b.set({ pos, last: path.length ? C.bySan(C.play(path.slice(0, -1)), path.at(-1)) : null, flip: step.card.rep.color === 'b', locked: !ready, ...extra });
   const foot = () => under.replaceChildren(sheet(path, path.length), moveInput((x) => { const m = C.bySan(pos, x); if (!m) return false; if (ready) answer(m); return true; }));
@@ -424,8 +506,9 @@ function trainView() {
     }
     says.replaceChildren(h('h1', { class: 'good' }, failed ? `${san}. Once more later.` : step.teach ? san : `${san}, right`));
     hintBtn.hidden = tellBtn.hidden = true;
-    await wait(failed ? 900 : 520);
-    next(s.i + 1);
+    // New moves and misses come with an explanation: wait until it has been read.
+    if (step.teach || failed) await pauseToRead(go, t); else await wait(520);
+    if (alive(t)) next(s.i + 1);
   }
   function finish() {
     const dueN = K.due(state, state.reps).length, freshN = K.fresh(state, state.reps).length;
@@ -436,6 +519,378 @@ function trainView() {
       h('div', { class: 'row' }, dueN ? h('button', { class: 'main', onclick: () => startTrain('review', null) }, `Review ${dueN} more`) : '', freshN ? h('button', { class: dueN ? '' : 'main', onclick: () => startTrain('learn', K.fresh(state, state.reps.filter((r) => r.id === s.repId)).length ? s.repId : null) }, 'Learn the next line') : '', h('button', { onclick: () => { location.hash = 'home'; } }, 'Done')));
   }
   next(0);
+}
+
+/* ---- today: one guided session ---- */
+// Warm up on due moves, learn one new idea, play it, recall the plan behind it, then fix what you missed.
+// Help fades per position (see K.helpLevel), so theory appears only while a move still needs it.
+const STOP = Symbol('stop');
+const sentence = (t) => (t.match(/^.+?[.!?](?=\s|$)/) || [t])[0];
+async function lossText(p0, m, want) {
+  const [a, z] = await Promise.all([evalWhite(C.make(p0, want)), evalWhite(C.make(p0, m))]);
+  const loss = (a.cp - z.cp) * (p0.turn === 'w' ? 1 : -1) / 100, reply = C.byUci(z.pos, z.best), s = C.san(p0, m);
+  return loss > 5 ? `${s} loses heavily${reply ? ` to ${C.san(z.pos, reply)}` : ''}.` : loss >= 0.3 ? `${s} costs you ${loss.toFixed(1)} pawns${reply ? `; the best reply is ${C.san(z.pos, reply)}` : ''}.` : `Stockfish finds ${s} about as good, but it is not your line.`;
+}
+function todayView() {
+  const t = epoch;
+  if (!state.reps.length) return $('main').replaceChildren(h('div', { class: 'stack' }, h('h1', {}, 'Nothing to practise yet'), h('p', { class: 'soft' }, 'Build a repertoire first. Today’s session then takes it from there.'), h('div', {}, h('a', { href: '#home', style: 'color:var(--teal)' }, 'Build a repertoire'))));
+  state.plans ||= {};
+  const warm = K.due(state, state.reps).slice(0, 12);
+  const learnRep = [rep(), ...state.reps].find((x) => x && K.nextLine(state, x));
+  const line = learnRep ? K.nextLine(state, learnRep).path : null;
+  const playRep = learnRep || rep();
+  const recall = K.duePlans(state, state.reps).slice(0, 2);
+  const newPlan = !!line && K.leaves(learnRep).some((l) => l.join() === line.join()); // a plan only where the line really ends
+  const minutes = Math.max(4, Math.round(warm.length * 0.25 + (line ? 6 : 2) + recall.length * 1.5));
+  const STAGES = [
+    ['warm', 'Warm up', warm.length ? plural(warm.length, 'due move') : 'nothing due', warm.length > 0],
+    ['learn', 'New idea', line ? `${learnRep.name}: ${K.numbered(line)}` : 'every line learned', !!line],
+    ['play', 'Play it', line ? 'the new line, then varied replies' : 'a game with varied replies', true],
+    ['plan', 'Plan', [newPlan ? 'what comes after the new line' : '', recall.length ? `recall ${plural(recall.length, 'plan')}` : ''].filter(Boolean).join(', ') || 'none due', newPlan || recall.length > 0],
+    ['fix', 'Fix misses', 'repeat what you missed', true],
+  ];
+  const { b, under, panel } = playArea((m) => onMove?.(m), playRep.color === 'b');
+  const strip = h('ol', { class: 'stages', 'aria-label': 'Session stages' }, STAGES.map(([id, name, what, on]) => h('li', { 'data-s': id, class: on ? '' : 'off', title: what }, h('strong', {}, name), h('span', {}, what))));
+  const where = h('p', { class: 'small soft' }), says = h('div', { class: 'says' }), tools = h('div', { class: 'row' }), extra = h('div', { class: 'stack' }), idea = h('div');
+  panel.replaceChildren(strip, h('div', { class: 'stack tight' }, where, says), tools, extra, idea, h('div', {}, pauseSwitch()));
+
+  let path = [], pos = C.parse(C.START), flip = playRep.color === 'b', onMove = null, deco = {}, asked = 0, right = 0;
+  const missed = new Map(), taught = [];
+  const check = () => { if (!alive(t)) throw STOP; };
+  const show = () => {
+    b.set({ pos, last: path.length ? C.bySan(C.play(path.slice(0, -1)), path.at(-1)) : null, flip, locked: !onMove, arrows: deco.arrows || [], marks: deco.marks || [] });
+    under.replaceChildren(sheet(path, path.length), moveInput((x) => { const m = C.bySan(pos, x); if (!m) return false; onMove?.(m); return true; }));
+  };
+  const stage = (id) => { const i = STAGES.findIndex((s) => s[0] === id); strip.querySelectorAll('li').forEach((li, k) => { li.classList.toggle('now', k === i); li.classList.toggle('done', i < 0 || k < i); }); idea.replaceChildren(); extra.replaceChildren(); tools.replaceChildren(); };
+  const nextMove = () => new Promise((res) => { onMove = (m) => { onMove = null; res(m); }; show(); });
+  const press = (labels) => new Promise((res) => tools.replaceChildren(...labels.map(([text, v, main]) => h('button', { class: main ? 'main' : '', onclick: () => { tools.replaceChildren(); res(v); } }, text))));
+  const cardAt = (r, p, at) => { const k = C.key(p), s = r.tree[k]?.[0]; return s && p.turn === r.color ? { id: `${r.id}|${k}`, rep: r, key: k, san: s, path: at } : null; };
+  async function walkTo(goal, color) {
+    flip = color === 'b'; deco = {};
+    const along = path.length <= goal.length && path.every((m, k) => goal[k] === m) && goal.length - path.length <= 6;
+    if (!along) { path = goal.slice(0, Math.max(0, goal.length - 1)); pos = C.play(path); show(); }
+    while (path.length < goal.length) { await wait(380); check(); path = goal.slice(0, path.length + 1); pos = C.play(path); show(); }
+  }
+  async function opp(san) { await wait(480); check(); path = [...path, san]; pos = C.play(path); show(); }
+  function shortIdea(at) {
+    theory(at).then((x) => { const p = x.paras.find((s) => !s.endsWith(':')); if (alive(t) && p) idea.replaceChildren(h('p', { class: 'small soft' }, h('strong', {}, `Idea behind ${at.at(-1)}: `), sentence(p))); }).catch(() => {});
+  }
+
+  // One question: find your move here. Returns whether it came without help.
+  async function ask(card, level, { record = true, count = true } = {}) {
+    check();
+    const want = C.bySan(pos, card.san), note = state.notes[card.key], before = path.slice();
+    let failed = false, tries = 0;
+    const miss = (m) => {
+      failed = true; tools.replaceChildren();
+      deco = { arrows: [want, ...(m ? [{ ...m, cls: 'miss', w: 10 }] : [])] }; show();
+      const detail = h('p', { class: 'soft' });
+      says.replaceChildren(h('h1', { class: m ? 'bad' : '' }, `Your move here is ${card.san}`), detail, note ? h('p', {}, note) : '', h('p', { class: 'small soft' }, 'Play it to continue.'));
+      fillTheory(idea, [...before, card.san], t);
+      if (m) lossText(C.play(before), m, want).then((x) => { if (alive(t) && detail.isConnected) detail.textContent = x; }).catch(() => {});
+    };
+    if (level === 'teach') {
+      deco = { arrows: [want] };
+      const why = h('p', { class: 'soft' });
+      says.replaceChildren(h('h1', {}, `Play ${card.san}`), why, note ? h('p', {}, note) : '');
+      masters(pos).then((d) => { const x = K.table(C.play(before), d).find((r) => r.san === card.san); if (alive(t) && x && why.isConnected) why.textContent = `${d.opening ? d.opening.name + '. ' : ''}Masters choose it in ${pct(x.share)} of ${num(K.total(d))} games.`; }).catch(() => {});
+      fillTheory(idea, [...before, card.san], t);
+    } else {
+      deco = level === 'hint' ? { marks: [want.from] } : {};
+      const prev = before.length ? `They played ${before.at(-1)}.` : 'Your first move.';
+      says.replaceChildren(h('h1', {}, 'Your move'), h('p', { class: 'soft' }, level === 'hint' ? `${prev} The marked piece moves.` : prev));
+      const piece = level === 'cue' && h('button', { onclick: () => { failed = true; deco = { marks: [want.from] }; piece.remove(); show(); } }, 'Show me the piece');
+      tools.replaceChildren(piece || '', h('button', { onclick: () => miss(null) }, 'Show me the move'));
+    }
+    for (;;) {
+      const m = await nextMove(); check();
+      const san = C.san(pos, m);
+      if (san === card.san) break;
+      if (level === 'teach' || failed) { deco = { ...deco, arrows: [want] }; show(); continue; }
+      if (!tries++) {
+        let v = { kind: 'novel' };
+        try { v = K.verdict(K.table(pos, await masters(pos)), san); } catch { /* counts as a miss */ }
+        check();
+        if (v.kind === 'main' || v.kind === 'playable') { says.replaceChildren(h('h1', { class: 'brass' }, `${san} is sound`), h('p', {}, `Masters play it in ${pct(v.share)} of games, but it is not your move here. What is yours?`)); continue; }
+      }
+      miss(m);
+    }
+    const ok = !failed;
+    tools.replaceChildren(); deco = {};
+    path = [...before, card.san]; pos = C.make(pos, want);
+    if (level !== 'teach') {
+      if (count) { asked++; if (ok) right++; else missed.set(card.id, { ...card, path: before }); }
+      if (record) { K.record(state, card, ok); save(); }
+    }
+    says.replaceChildren(h('h1', { class: 'good' }, level === 'teach' ? card.san : ok ? `${card.san}, right` : `${card.san}. Again before you finish.`));
+    // Explanation after the move fades with the card: full while new or shaky, one line while learning, none once solid.
+    if (ok && level === 'hint') fillTheory(idea, path, t);
+    else if (ok && level === 'cue') shortIdea(path);
+    else if (ok && level === 'none') idea.replaceChildren();
+    show();
+    // A full explanation is on screen after new moves, misses and shaky moves: wait for the reader.
+    // The one-line idea of a move you are learning stays visible while the game goes on.
+    if (level === 'teach' || level === 'hint' || !ok) await pauseToRead(tools, t); else await wait(450);
+    check();
+    return ok;
+  }
+
+  async function warmUp() {
+    for (const [i, card] of warm.entries()) {
+      where.textContent = `Warm up · ${i + 1} of ${warm.length} · ${card.rep.name}`;
+      await walkTo(card.path, card.rep.color);
+      await ask(card, K.helpLevel(K.getCard(state, card)));
+    }
+  }
+  async function learn() {
+    where.textContent = `New idea · ${learnRep.name}`;
+    flip = learnRep.color === 'b'; path = []; pos = C.parse(C.START); deco = {}; show();
+    for (const s of line) {
+      check();
+      const c = cardAt(learnRep, pos, path.slice());
+      if (!c) { await opp(s); continue; }
+      const st = K.getCard(state, c);
+      if (st) await ask(c, K.helpLevel(st));
+      else { await ask(c, 'teach'); taught.push(c); }
+    }
+  }
+  async function game(r, forced, label) {
+    flip = r.color === 'b'; path = []; pos = C.parse(C.START); deco = {}; idea.replaceChildren(); show();
+    where.textContent = label;
+    says.replaceChildren(h('h1', {}, 'New game'), h('p', { class: 'soft' }, forced ? 'The line you just learned, from memory. No arrows this time.' : 'Your opponent now picks among the replies you have prepared, favouring the ones you know least.'));
+    await wait(1300); check();
+    let end = 'End of your preparation';
+    while (path.length < 40) {
+      if (pos.turn === r.color) {
+        const c = cardAt(r, pos, path.slice());
+        if (!c) { end = path.length ? `You have no answer to ${path.at(-1)} yet` : end; break; }
+        const st = K.getCard(state, c);
+        await ask(c, st ? K.helpLevel(st) : 'cue');
+        continue;
+      }
+      let san;
+      if (forced) san = forced[path.length];
+      else if (path.length < r.start.length && path.every((s, i) => s === r.start[i])) san = r.start[path.length];
+      else {
+        const d = await masters(pos); check();
+        san = K.chooseReply(state, r, pos, K.total(d) < 20 ? [] : K.table(pos, d), { prepared: true });
+        if (san) K.markFaced(state, r, pos, san);
+      }
+      if (!san) break;
+      await opp(san);
+    }
+    idea.replaceChildren();
+    says.replaceChildren(h('h1', {}, end), h('p', { class: 'soft' }, K.numbered(path)), end.startsWith('You have') ? h('p', { class: 'small soft' }, 'Add one in Study when you finish.') : '');
+    await press([['Continue', 1, true]]); check();
+  }
+  async function playIt() {
+    if (line) await game(learnRep, line, 'Play it · the new line');
+    await game(playRep, null, 'Play it · varied replies');
+  }
+  async function planCard(r, leaf, first) {
+    where.textContent = `Plan · ${r.name}`;
+    await walkTo(leaf, r.color); deco = {}; show();
+    const key = C.key(pos), card = K.planCard(r, leaf), box = h('div', { class: 'stack' }, h('p', { class: 'soft' }, 'Reading master games from here…'));
+    const words = h('textarea', { id: 'plan-words', placeholder: 'In a sentence or two: where do your pieces go, which pawn break, what are you aiming at?', 'aria-label': 'Your plan' });
+    const reveal = async () => {
+      try {
+        const pl = await K.planFrom(leaf, masters); check();
+        if (!pl.cont.length) return box.replaceChildren(h('p', { class: 'soft' }, 'Too few master games go past this position to show a plan. Write your own from Study and the engine line.'));
+        const me = r.color, list = (c) => {
+          const items = [];
+          const cs = pl.castle[c];
+          if (cs) items.push(cs.done ? `Already castled ${cs.side}` : `Castles ${cs.side} (${cs.label})`);
+          if (pl.breaks[c].length) items.push(`Pawn ${pl.breaks[c].length > 1 ? 'breaks' : 'break'}: ${pl.breaks[c].join(', ')}`);
+          items.push(...pl.routes[c].slice(0, 2));
+          return items.length ? h('ul', {}, items.map((x) => h('li', {}, x))) : h('p', { class: 'small soft' }, 'Nothing stands out in the main line.');
+        };
+        box.replaceChildren(h('h3', {}, 'How masters continue'), h('p', {}, K.numberedFrom(leaf.length, pl.cont)), h('p', { class: 'small soft' }, `The most played move each time, from ${plural(pl.games, 'master game')} at the start.`),
+          h('div', { class: 'plan' }, h('div', {}, h('strong', {}, 'You'), list(me)), h('div', {}, h('strong', {}, 'They'), list(me === 'w' ? 'b' : 'w'))),
+          pl.trades.length ? h('p', {}, h('strong', {}, 'Typical trades: '), pl.trades.map((x) => `${x.label} (${x.text})`).join(', ')) : '');
+        // Draw your side's pawn breaks on the board.
+        let p = pos; const arrows = [];
+        for (const s of pl.cont) { const m = C.bySan(p, s); if (p.turn === me && m.piece === 'p' && pl.breaks[me].some((x) => x.endsWith(s))) arrows.push({ ...m, w: 12 }); p = C.make(p, m); }
+        deco = { arrows }; show();
+      } catch (e) { if (e === STOP) throw e; box.replaceChildren(h('p', { class: 'bad' }, e.message)); }
+    };
+    if (first) {
+      says.replaceChildren(h('h1', {}, 'What happens next'), h('p', { class: 'soft' }, 'Your line ends here. Read how masters continue, then put the plan in your own words. In a day or two you will be asked to recall it.'));
+      words.value = state.plans[key] || '';
+      extra.replaceChildren(box, words);
+      await reveal();
+      await press([['Save plan and continue', 1, true]]); check();
+      if (words.value.trim()) state.plans[key] = words.value.trim();
+      K.record(state, card, true); save();
+    } else {
+      says.replaceChildren(h('h1', {}, 'What is your plan here?'), h('p', { class: 'soft' }, `${r.name}, after ${K.numbered(leaf).split(' ').slice(-3).join(' ')}. Think it through or write it down, then compare.`));
+      extra.replaceChildren(words);
+      await press([['Show the plan', 1, true]]); check();
+      const mine = state.plans[key], now = words.value.trim();
+      extra.replaceChildren(mine ? h('div', { class: 'says' }, h('strong', {}, 'Your saved plan'), h('p', {}, mine)) : '', now && now !== mine ? h('p', {}, h('strong', {}, 'Just now: '), now) : '', box);
+      await reveal();
+      const ok = await press([['I knew the plan', true, true], ['I did not', false]]); check();
+      if (now && !mine) state.plans[key] = now;
+      asked++; if (ok) right++;
+      K.record(state, card, ok); save();
+    }
+    extra.replaceChildren(); deco = {}; show();
+  }
+  async function plans() {
+    if (newPlan && K.planCards(state, learnRep).some((c) => c.key === K.keyOf(line))) await planCard(learnRep, line, true);
+    for (const c of recall) await planCard(c.rep, c.path, false);
+  }
+  async function fix() {
+    let round = [...missed.values()];
+    for (let pass = 0; pass < 2 && round.length; pass++) {
+      const again = [];
+      for (const [i, card] of round.entries()) {
+        where.textContent = `Fix misses · ${i + 1} of ${round.length}`;
+        await walkTo(card.path, card.rep.color);
+        if (!await ask(card, 'cue', { record: false, count: false })) again.push(card);
+      }
+      round = again;
+    }
+  }
+  function finish() {
+    stage(null); where.textContent = 'Session done';
+    const tomorrow = K.due(state, state.reps, Date.now() + K.DAY).length + K.duePlans(state, state.reps, Date.now() + K.DAY).length;
+    const streakN = K.streak(state.log);
+    says.replaceChildren(h('h1', {}, asked ? `${right} of ${asked} right first time` : 'Session done'),
+      h('p', { class: 'soft' }, [taught.length ? `You learned ${plural(taught.length, 'new move')}.` : '', `${plural(tomorrow, 'item')} due by tomorrow.`, streakN ? `${plural(streakN, 'day')} in a row.` : ''].filter(Boolean).join(' ')));
+    tools.replaceChildren(h('button', { class: 'main', onclick: () => { location.hash = 'home'; } }, 'Done'), line ? h('button', { onclick: () => { active = learnRep.id; study.path = line.slice(); study.full = line.slice(); location.hash = 'study'; } }, 'Study the new line') : '');
+    status();
+  }
+  async function run() {
+    try {
+      for (const [id, fn] of [['warm', warmUp], ['learn', learn], ['play', playIt], ['plan', plans], ['fix', fix]]) {
+        if (!STAGES.find((s) => s[0] === id)[3] && id !== 'fix') continue;
+        stage(id);
+        try { await fn(); } catch (e) { if (e === STOP) throw e; toast(`${e.message} Moving on.`); }
+      }
+      finish();
+    } catch (e) { if (e !== STOP) throw e; }
+  }
+  where.textContent = 'Today';
+  says.replaceChildren(h('h1', {}, 'Today’s session'), h('p', { class: 'soft' }, `About ${minutes} minutes, in one flow. Help fades for each position as you learn it: arrows and explanations at first, then a marked piece, then nothing.`));
+  tools.replaceChildren(h('button', { class: 'main', onclick: run }, 'Start'));
+  if (line) idea.replaceChildren(h('p', { class: 'small soft' }, `New today: ${learnRep.name}, ${K.numbered(line)}`));
+  show();
+}
+
+/* ---- play ---- */
+const playOpts = { length: 10, explain: 'miss', replies: 'all' };
+function playView() {
+  const t = epoch, r = rep();
+  if (!r) return $('main').replaceChildren(h('div', { class: 'stack' }, h('h1', {}, 'Choose an opening first'), h('p', { class: 'soft' }, 'Build a repertoire, then play it here against replies that change every game.'), h('div', {}, h('a', { href: '#home', style: 'color:var(--teal)' }, 'Build a repertoire'))));
+  let path = [], pos = C.parse(C.START), mode = 'opp', tries = 0, hinted = false;
+  const log = [], moves = () => log.length;
+  const { b, under, panel } = playArea((m) => answer(m), r.color === 'b');
+  const says = h('div', { class: 'says' }), idea = h('div'), hist = h('div'), prog = h('progress', { max: playOpts.length, value: 0, 'aria-label': 'Moves played' });
+  const opt = (id, label, pairs, num) => h('label', { class: 'small soft' }, label, h('select', { id, onchange: (e) => { playOpts[id] = num ? +e.target.value : e.target.value; if (id !== 'explain') render(); } }, pairs.map(([v, text]) => h('option', { value: v, selected: playOpts[id] === v }, text))));
+  const help = h('button', { onclick: () => { if (mode === 'me') miss(null); } }, 'Show me the move'), go = h('div', { class: 'row' });
+  panel.replaceChildren(h('div', { class: 'row' }, repPicker(render), h('button', { onclick: render }, 'New game')),
+    h('div', { class: 'row' }, opt('length', 'Play', [[6, '6 moves'], [8, '8 moves'], [10, '10 moves'], [15, '15 moves']], true), opt('replies', 'against', [['all', 'any common reply'], ['known', 'my prepared replies first']]), opt('explain', 'explain', [['miss', 'when I miss'], ['each', 'every move'], ['end', 'nothing until the end']]), pauseSwitch()),
+    prog, says, h('div', { class: 'row' }, help), go, idea, hist);
+  const show = (extra = {}) => {
+    b.set({ pos, last: path.length ? C.bySan(C.play(path.slice(0, -1)), path.at(-1)) : null, flip: r.color === 'b', locked: mode !== 'me', ...extra });
+    under.replaceChildren(sheet(path, path.length), mode === 'done' ? '' : moveInput((x) => { const m = C.bySan(pos, x); if (!m) return false; if (mode === 'me') answer(m); return true; }));
+    help.hidden = mode !== 'me';
+  };
+  const cardHere = () => { const key = C.key(pos), san = r.tree[key]?.[0]; return san ? { id: `${r.id}|${key}`, rep: r, key, san } : null; };
+  const explain = (why) => { const on = playOpts.explain === 'each' || (playOpts.explain === 'miss' && why); if (on) fillTheory(idea, path, t); else idea.replaceChildren(); return on; };
+  const fail = (e, again) => { if (!alive(t)) return; mode = 'opp'; show(); says.replaceChildren(h('p', { class: 'bad' }, e.message), h('div', {}, h('button', { onclick: again }, 'Try again'))); };
+
+  async function turn() {
+    if (!alive(t)) return;
+    if (!C.legal(pos).length) return finish(C.inCheck(pos) ? 'Checkmate' : 'Stalemate');
+    if (moves() >= playOpts.length) return finish();
+    mode = 'opp'; show();
+    try {
+      // Reach the opening's own first moves without choosing: they are what you came to practise.
+      const inIntro = path.length < r.start.length && path.every((s, i) => s === r.start[i]);
+      if (pos.turn === r.color) {
+        if (!cardHere()) { const d = await masters(pos); if (!alive(t)) return; if (K.total(d) < 20) return finish('End of the book'); }
+        tries = 0; hinted = false; mode = 'me'; show();
+        if (!log.length || log.at(-1).ok) says.replaceChildren(h('h1', {}, 'Your move'), h('p', { class: 'soft' }, path.length ? `They played ${path.at(-1)}.${cardHere() ? '' : ' You have no answer saved here. Find one.'}` : 'Begin your opening.'));
+        else says.append(h('p', {}, `They played ${path.at(-1)}. Your move.`));
+        return;
+      }
+      let san;
+      if (inIntro) san = r.start[path.length];
+      else {
+        const d = await masters(pos); if (!alive(t)) return;
+        san = K.chooseReply(state, r, pos, K.total(d) < 20 ? [] : K.table(pos, d), { prepared: playOpts.replies === 'known' });
+        if (!san) return finish('End of the book');
+        K.markFaced(state, r, pos, san);
+      }
+      await wait(log.length && !log.at(-1).ok ? 1100 : 550); if (!alive(t)) return;
+      const m = C.bySan(pos, san);
+      path = [...path, san]; pos = C.make(pos, m); turn();
+    } catch (e) { fail(e, turn); }
+  }
+  async function commit(m, entry) {
+    const card = cardHere();
+    if (card) K.record(state, card, entry.ok);
+    log.push({ ...entry, path, san: C.san(pos, m), fresh: !card });
+    prog.value = moves(); path = [...path, C.san(pos, m)]; pos = C.make(pos, m); mode = 'opp'; save();
+    const explained = explain(!entry.ok || !card);
+    const s = log.at(-1).san;
+    says.replaceChildren(h('h1', { class: entry.ok ? 'good' : 'brass' }, entry.ok ? (card ? `${s}, right` : `${s} is a book move`) : card ? `${s}. You will see this again.` : `${s} is the move to know here`), entry.note ? h('p', { class: 'soft' }, entry.note) : '');
+    history();
+    if (explained) { show(); await pauseToRead(go, t); }
+    if (alive(t)) turn();
+  }
+  const bookMove = async () => K.pickOwn(K.table(pos, await masters(pos)), 'main')?.m;
+  async function miss(m) {
+    hinted = true;
+    const p0 = pos, card = cardHere(), note = state.notes[C.key(pos)], detail = h('p', { class: 'soft' });
+    let want;
+    try { want = card ? C.bySan(pos, card.san) : await bookMove(); } catch (e) { return toast(e.message); }
+    if (!alive(t) || pos !== p0) return;
+    if (!want) return finish('End of the book');
+    const w = C.san(pos, want);
+    mode = 'me'; show({ arrows: [want, ...(m ? [{ ...m, cls: 'miss', w: 10 }] : [])] });
+    says.replaceChildren(h('h1', { class: m ? 'bad' : '' }, card ? `Your move here is ${w}` : `Masters play ${w}`), detail, note ? h('p', {}, note) : '', h('p', { class: 'small soft' }, 'Play it to continue the game.'));
+    if (playOpts.explain !== 'end') fillTheory(idea, [...path, w], t);
+    if (!m) return;
+    try {
+      const [a, z] = await Promise.all([evalWhite(C.make(p0, want)), evalWhite(C.make(p0, m))]);
+      if (!alive(t) || pos !== p0) return;
+      const loss = (a.cp - z.cp) * (p0.turn === 'w' ? 1 : -1) / 100, reply = C.byUci(z.pos, z.best);
+      detail.textContent = loss > 5 ? `${C.san(p0, m)} loses heavily${reply ? ` to ${C.san(z.pos, reply)}` : ''}.` : loss >= 0.3 ? `${C.san(p0, m)} costs you ${loss.toFixed(1)} pawns${reply ? `; the best reply is ${C.san(z.pos, reply)}` : ''}.` : `Stockfish finds ${C.san(p0, m)} about as good, but it leaves your line.`;
+    } catch { /* engine is optional */ }
+  }
+  async function answer(m) {
+    if (mode !== 'me') return;
+    const p0 = pos, san = C.san(pos, m), card = cardHere();
+    if (card && san === card.san) return commit(m, { ok: !hinted });
+    if (card && hinted) return miss(m);
+    mode = 'wait'; b.locked = true;
+    try {
+      const d = await masters(p0), v = K.verdict(K.table(p0, d), san);
+      if (!alive(t) || pos !== p0) return;
+      if (!card && (v.kind === 'main' || v.kind === 'playable' || hinted && C.san(pos, await bookMove()) === san)) { if (alive(t)) commit(m, { ok: !hinted, note: `Masters play it in ${pct(v.share)} of games.` }); return; }
+      if (card && !tries++ && (v.kind === 'main' || v.kind === 'playable')) {
+        mode = 'me'; show();
+        says.replaceChildren(h('h1', { class: 'brass' }, `${san} is sound`), h('p', {}, `Masters play it in ${pct(v.share)} of games, but it is not the move you chose. What is yours?`));
+        return;
+      }
+    } catch (e) { if (!card) { mode = 'me'; show(); return toast(e.message); } }
+    miss(m);
+  }
+  const history = () => hist.replaceChildren(log.length ? h('div', { class: 'scroll' }, h('table', {}, h('tbody', {}, log.map((x) => h('tr', { class: 'pick', title: 'Open in Study', onclick: () => { study.path = [...x.path, x.san]; study.full = path.slice(); location.hash = 'study'; } },
+    h('td', {}, h('button', { class: 'san' }, `${(x.path.length / 2 | 0) + 1}${r.color === 'w' ? '.' : '…'} ${x.san}`)), h('td', { class: x.ok ? 'good' : 'bad' }, x.ok ? 'Right' : 'Missed'), h('td', { class: 'small soft' }, x.fresh ? 'new to your repertoire' : '')))))) : '');
+  async function finish(head) {
+    mode = 'done'; idea.replaceChildren(); show(); status();
+    const right = log.filter((x) => x.ok).length, fresh = log.filter((x) => x.fresh), last = log.at(-1), ev = h('p', { class: 'soft' });
+    const line = last ? [...last.path, last.san] : [];
+    const keep = fresh.length > 0 && h('button', { class: 'main', onclick: () => { keep.disabled = true; change(r, `Saved ${plural(fresh.length, 'new answer')} to ${r.name}.`, () => K.addLineKeeping(r, line)); } }, `Save ${plural(fresh.length, 'new answer')}`);
+    says.replaceChildren(h('h1', {}, head && head !== 'End of the book' ? head : `${right} of ${log.length} right first time`), head === 'End of the book' ? h('p', { class: 'soft' }, 'You reached the end of master theory in this line.') : '', ev,
+      h('div', { class: 'row' }, keep || '', h('button', { class: keep ? '' : 'main', onclick: render }, 'Play again, new replies'), h('button', { onclick: () => { study.path = line; study.full = path.slice(); location.hash = 'study'; } }, 'Study this game')));
+    if (line.length) fillTheory(idea, line, t);
+    try { const e = await evalWhite(pos); if (alive(t)) ev.textContent = `Position after ${path.at(-1)}: ${showEval(e.cp)}.`; } catch { /* engine is optional */ }
+  }
+  turn();
 }
 
 /* ---- spar ---- */
@@ -505,7 +960,7 @@ function sparView() {
 }
 
 /* ---- routing ---- */
-const VIEWS = { home, study: studyView, train: trainView, spar: sparView };
+const VIEWS = { home, today: todayView, study: studyView, play: playView, train: trainView, spar: sparView };
 function render() {
   epoch++;
   view = VIEWS[location.hash.slice(1)] ? location.hash.slice(1) : 'home';
