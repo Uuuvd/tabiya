@@ -51,6 +51,14 @@ This is a practice rating against Stockfish, not a Lichess or FIDE rating. It is
 
 **Raise your goal in steps.** Aim 200 to 300 points above where you are. When you get there, set the next goal.
 
+## If Stockfish stops working
+
+Tabiya looks after the engine itself. If Stockfish crashes or stops answering, it is started again and the move is tried once more, usually without you noticing. If that is not enough:
+
+- **Restart engine**, under the game controls or next to any engine error, starts Stockfish afresh. Your game carries on.
+- **Restart Tabiya** appears when the program running in Terminal is older than the app's files, for example after an update. It restarts the whole program and reloads the page. Copies started before this button existed have to be restarted by hand: close the Terminal window and double-click `Start Tabiya.command`.
+- "Stockfish was not found" means it is not installed: `brew install stockfish`, then press Restart engine.
+
 ## Files
 
 - `data/progress.json` holds your openings, games, rating, practice schedule and notes (`.bak` is the previous save). Back it up.

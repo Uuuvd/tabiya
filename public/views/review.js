@@ -3,7 +3,7 @@
 import * as C from '../chess.js';
 import * as G from '../game.js';
 import * as I from '../insight.js';
-import { h, plural, analyse, lineSan, state, app, alive, render, save, playArea } from '../ui.js';
+import { h, plural, analyse, lineSan, state, app, alive, render, save, playArea, engineHelp } from '../ui.js';
 
 const moveNo = (ply) => `${(ply >> 1) + 1}${ply % 2 ? '…' : '.'}`;
 const lower = (s) => s.replace(/^./, (c) => c.toLowerCase());
@@ -132,7 +132,7 @@ export function reviewView() {
     const bar = h('progress', { max: ps.length, value: 0, 'aria-label': 'Review progress' }), line = h('p', { class: 'soft' }, 'Stockfish is going through your game, about half a second per move…');
     panel.replaceChildren(head, h('div', { class: 'stack tight' }, line, bar));
     analyseGame(game, (i) => { if (alive(t)) bar.value = i; }).then(() => { if (alive(t)) render(); })
-      .catch((e) => { if (alive(t)) line.replaceChildren(h('span', { class: 'bad' }, e.status === 501 ? 'Stockfish is not installed, so games cannot be reviewed.' : e.message), ' ', h('button', { onclick: render }, 'Try again')); });
+      .catch((e) => { if (alive(t)) { bar.remove(); line.replaceChildren(engineHelp(e, render)); } });
     return go(at);
   }
   const keys = rv.moments.map((i) => h('li', {}, h('button', { class: 'moment', onclick: () => go(i, i) },

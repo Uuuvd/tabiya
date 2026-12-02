@@ -4,7 +4,7 @@ import * as C from '../chess.js';
 import * as K from '../core.js';
 import * as G from '../game.js';
 import * as I from '../insight.js';
-import { h, pct, num, plural, side, wait, masters, analyse, engineMove, lineSan, state, app, alive, render, save, status, toast, sheet, moveInput, playArea } from '../ui.js';
+import { h, pct, num, plural, side, wait, masters, analyse, engineMove, lineSan, state, app, alive, render, save, status, toast, sheet, moveInput, playArea, restartEngine, engineHelp } from '../ui.js';
 import { analyseGame } from './review.js';
 
 const BOOK = 25; // a position counts as theory while at least this many master games reach it
@@ -34,7 +34,7 @@ export function playFrom(repId) {
 export function runGame({ g, b, under, box, t, onEnd }) {
   const me = g.color, them = other(me);
   const r = g.rep ? state.reps.find((x) => x.id === g.rep) : null;
-  let pos, seen, busy = false, over = false, deco = {}, confirm = 0, last = null;
+  let pos, seen, busy = false, over = false, deco = {}, confirm = 0, last = null, recovered = false;
   const replay = () => {
     pos = C.parse(C.START); seen = [C.key(pos)];
     for (const s of g.moves) { pos = C.make(pos, C.bySan(pos, s)); seen.push(C.key(pos)); }
@@ -48,7 +48,13 @@ export function runGame({ g, b, under, box, t, onEnd }) {
   const ideaBtn = h('button', { class: 'main', onclick: () => idea(), title: 'Stockfish’s top three moves, why they work, and what your opponent threatens. Counts as help.' }, 'Show idea');
   const backBtn = h('button', { onclick: () => takeback(), title: 'Take back your last move. Counts as help.' }, 'Take back');
   const quitBtn = h('button', { onclick: () => resign() });
-  box.replaceChildren(h('div', { class: 'row apart' }, head, phase), says, h('div', { class: 'row' }, ideaBtn, backBtn, quitBtn), coach, notes);
+  // Always within reach: start Stockfish afresh if it seems stuck. A move it was thinking about is tried again.
+  const fixBtn = h('button', { class: 'bare', onclick: async () => {
+    fixBtn.disabled = true; fixBtn.textContent = 'Restarting…';
+    try { await restartEngine(); toast('Stockfish restarted.'); } catch (e) { toast(e.message); }
+    fixBtn.disabled = false; fixBtn.textContent = 'Restart engine';
+  } }, 'Restart engine');
+  box.replaceChildren(h('div', { class: 'row apart' }, head, phase), says, h('div', { class: 'row' }, ideaBtn, backBtn, quitBtn), coach, notes, h('p', { class: 'small soft' }, 'Engine stuck? ', fixBtn));
   head.textContent = `You have ${side(me)} · Stockfish, about ${g.elo}${r ? ` · ${r.name}` : ''}`;
 
   function show() {
@@ -130,13 +136,20 @@ export function runGame({ g, b, under, box, t, onEnd }) {
       ({ row } = await apply(C.bySan(p0, san), them));
       if (!alive(t)) return;
       const facts = I.explain(p0, C.bySan(p0, san)).filter((f) => f.kind !== 'risk');
-      busy = false;
+      busy = false; recovered = false;
       say('Your move', h('p', {}, h('strong', {}, `${moveNo(g.moves.length - 1)} ${san}`), facts.length ? `: ${I.sentence(facts, 2).replace(/^./, (c) => c.toLowerCase())}` : '', row ? h('span', { class: 'soft' }, ` A master move, ${pct(row.share)} of games.`) : ''));
       step();
     } catch (e) {
-      if (!alive(t)) return;
+      if (!alive(t) || pos !== p0) return;
+      // First failure: restart Stockfish and try again without bothering you. Only a second failure is shown.
+      if (!recovered && !e.outdated && !e.down && e.status !== 501) {
+        recovered = true; say('Stockfish stalled', 'Restarting it and trying again…');
+        try { await restartEngine(); } catch { /* the retry below reports it */ }
+        if (alive(t) && pos === p0) step();
+        return;
+      }
       busy = false; show();
-      say('Stockfish could not move', h('p', { class: 'bad' }, e.message), h('div', {}, h('button', { onclick: () => step() }, 'Try again')));
+      say('Stockfish could not move', engineHelp(e, () => { recovered = false; step(); }));
       backBtn.disabled = true; ideaBtn.disabled = true;
     }
   }
@@ -194,7 +207,7 @@ export function runGame({ g, b, under, box, t, onEnd }) {
         loose.length || targets.length ? h('li', { class: 'idea' }, h('i', { class: 'sw ring' }), h('p', {}, [
           loose.length ? `Loose: your ${loose.map(pieceAt).join(', ')}.` : '', targets.length ? `Theirs to take: the ${targets.map(pieceAt).join(', ')}.` : ''].filter(Boolean).join(' '))) : ''),
         h('p', { class: 'small soft' }, `Help used on ${plural(g.helped.length, 'move')}${g.helped.length > 3 ? ': this game moves your rating half as much' : ''}.`));
-    } catch (e) { if (alive(t) && pos === p0) coach.replaceChildren(h('p', { class: 'bad' }, e.status === 501 ? 'Stockfish is not installed, so the coach is off.' : e.message)); }
+    } catch (e) { if (alive(t) && pos === p0) coach.replaceChildren(engineHelp(e, () => idea())); }
     finally { if (alive(t)) show(); }
   }
 
@@ -259,7 +272,7 @@ export function reviewLine(game, t) {
   else {
     line.textContent = 'Stockfish is reviewing your game…';
     analyseGame(game, (i) => { if (alive(t)) bar.value = i; }).then((rv) => { if (alive(t) && box.isConnected) done(rv); })
-      .catch((e) => { if (alive(t)) { bar.remove(); line.textContent = `No review: ${e.status === 501 ? 'Stockfish is not installed.' : e.message}`; } });
+      .catch((e) => { if (alive(t)) { bar.remove(); line.textContent = 'No review yet.'; box.append(engineHelp(e, () => box.replaceWith(reviewLine(game, t)))); } });
   }
   return box;
 }

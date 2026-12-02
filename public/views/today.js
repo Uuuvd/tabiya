@@ -5,7 +5,7 @@ import * as C from '../chess.js';
 import * as K from '../core.js';
 import * as G from '../game.js';
 import * as I from '../insight.js';
-import { h, pct, num, plural, side, wait, masters, theory, evalWhite, analyse, state, app, alive, rep, render, save, status, toast, sheet, moveInput, fillTheory, pauseSwitch, pauseToRead, playArea, openStudy } from '../ui.js';
+import { h, pct, num, plural, side, wait, masters, theory, evalWhite, analyse, state, app, alive, rep, render, save, status, toast, sheet, moveInput, fillTheory, pauseSwitch, pauseToRead, playArea, openStudy, engineHelp } from '../ui.js';
 import { runGame, newGame, ladderLevel, headline, ratingLine } from './play.js';
 import { analyseGame, positions, moment } from './review.js';
 
@@ -281,7 +281,16 @@ export function todayView() {
     const bar = h('progress', { max: gm.moves.length + 1, value: 0, 'aria-label': 'Review progress' });
     says.replaceChildren(h('h1', {}, headline(gm)), h('p', {}, ratingLine(gm)), h('p', { class: 'soft' }, 'Stockfish is going through the game…'), bar);
     let rv;
-    try { rv = await analyseGame(gm, (i) => { bar.value = i; }); } catch (e) { says.append(h('p', { class: 'bad' }, e.status === 501 ? 'Stockfish is not installed, so there is no review.' : e.message)); return; }
+    // If Stockfish fails here, offer the restart and carry on with the review once it works.
+    for (;;) {
+      try { rv = await analyseGame(gm, (i) => { bar.value = i; }); break; } catch (e) {
+        check(); bar.remove();
+        const skip = await new Promise((res) => { says.append(engineHelp(e, () => res(false))); tools.replaceChildren(h('button', { onclick: () => res(true) }, 'Skip the review')); });
+        check(); tools.replaceChildren();
+        if (skip) return;
+        says.append(bar);
+      }
+    }
     check();
     const ps = positions(gm.moves);
     for (const [k, i] of rv.moments.entries()) {

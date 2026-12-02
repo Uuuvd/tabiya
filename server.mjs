@@ -100,15 +100,26 @@ async function theory(sans) {
 }
 
 // Stockfish. Two long-lived processes, so the opponent's strength limits never touch analysis.
-function makeEngine(setup) {
-  let cur = null, missing = false;
+// Each one looks after itself: a process that crashes or stalls is replaced and the search is tried once more,
+// a missing program is looked for again after a short wait, and restart() starts it afresh on request.
+export const VERSION = 2; // the page compares this with its own, to spot a server started before an update
+const notInstalled = () => Object.assign(new Error('Stockfish was not found. Install it (on a Mac: brew install stockfish), then press Restart engine.'), { status: 501 });
+const stalled = (m) => Object.assign(new Error(m), { status: 503, retry: true });
+function makeEngine(name, setup) {
+  let cur = null, missingUntil = 0, restarts = 0, lastError = null;
   const queue = lane(0);
   const get = () => {
-    if (cur || missing) return cur;
+    if (cur) return cur;
+    if (missingUntil > Date.now()) return null;
     const child = spawn(process.env.STOCKFISH || 'stockfish', [], { stdio: ['pipe', 'pipe', 'ignore'] });
     const me = { child, buf: '', on: null, fail: null };
-    const gone = (isMissing) => { if (isMissing) missing = true; if (cur === me) cur = null; me.fail?.(new Error('Stockfish stopped.')); };
-    child.on('error', () => gone(true));
+    const gone = (isMissing) => {
+      if (isMissing) missingUntil = Date.now() + 15000;
+      if (cur === me) cur = null;
+      const f = me.fail; me.fail = me.on = null;
+      f?.(isMissing ? notInstalled() : stalled('Stockfish stopped unexpectedly.'));
+    };
+    child.on('error', (e) => gone(e.code === 'ENOENT'));
     child.on('exit', () => gone(false));
     child.stdin.on('error', () => {});
     child.stdout.on('data', (d) => {
@@ -119,13 +130,14 @@ function makeEngine(setup) {
     child.stdin.write(`uci\n${setup}isready\n`);
     return (cur = me);
   };
+  const drop = (e, why) => { if (cur === e) cur = null; const f = e.fail; e.fail = e.on = null; f?.(why); e.child.kill('SIGKILL'); };
   // One search: returns the deepest score and line for each of the top `lines` moves.
-  const search = (fen, { prep = '', go, lines = 1, limit = 9000 }) => queue(() => new Promise((ok, no) => {
+  const once = (fen, { prep = '', go, lines = 1, limit = 6000 }) => queue(() => new Promise((ok, no) => {
     const e = get();
-    if (!e) return no(Object.assign(new Error('Stockfish is not installed.'), { status: 501 }));
-    const t = setTimeout(() => { e.child.kill(); no(Object.assign(new Error('Stockfish took too long.'), { status: 504 })); }, limit);
+    if (!e) return no(notInstalled());
+    const t = setTimeout(() => drop(e, stalled('Stockfish stopped answering.')), limit);
     const byDepth = new Map(); // depth -> (line number -> line), so all lines come from one finished depth
-    e.fail = (x) => { clearTimeout(t); no(Object.assign(x, { status: 501 })); };
+    e.fail = (x) => { clearTimeout(t); no(x); };
     e.on = (l) => {
       const m = l.match(/^info .*\bdepth (\d+) .*\bscore (cp|mate) (-?\d+)(?! (?:lower|upper)bound).* pv (.+)$/);
       if (m) { const d = +m[1]; if (!byDepth.has(d)) byDepth.set(d, new Map()); byDepth.get(d).set(+(l.match(/\bmultipv (\d+)/)?.[1] || 1), { depth: d, [m[2]]: +m[3], pv: m[4].split(' ').slice(0, 10) }); }
@@ -140,10 +152,31 @@ function makeEngine(setup) {
     };
     e.child.stdin.write(`${prep}setoption name MultiPV value ${lines}\nposition fen ${fen}\n${go}\n`);
   }));
-  return { search, kill: () => cur?.child.kill() };
+  // A crash or stall gets one more try on a fresh process before the caller hears about it.
+  const search = (fen, opts) => once(fen, opts).catch((e) => {
+    if (!e.retry) throw e;
+    restarts++; lastError = e.message;
+    console.log(`Stockfish (${name}): ${e.message} Started it again.`);
+    return once(fen, opts);
+  });
+  // Start afresh: stop the process (a search in progress is retried on the new one), then wait until it answers.
+  async function restart() {
+    missingUntil = 0; restarts++;
+    if (cur) drop(cur, stalled('Stockfish was restarted.'));
+    return queue(() => new Promise((ok, no) => {
+      const e = get();
+      if (!e) return no(notInstalled());
+      const t = setTimeout(() => drop(e, stalled('Stockfish did not answer after a restart.')), 6000);
+      e.fail = (x) => { clearTimeout(t); no(x); };
+      e.on = (l) => { if (l === 'readyok') { clearTimeout(t); e.on = e.fail = null; ok(); } };
+      e.child.stdin.write('isready\n');
+    }));
+  }
+  const status = () => ({ running: !!cur, missing: missingUntil > Date.now(), restarts, lastError });
+  return { search, restart, status, kill: () => cur?.child.kill() };
 }
-const analyst = makeEngine('setoption name Hash value 64\n');
-const opponent = makeEngine('setoption name Hash value 16\n');
+const analyst = makeEngine('analyst', 'setoption name Hash value 64\n');
+const opponent = makeEngine('opponent', 'setoption name Hash value 16\n');
 
 // Full-strength evaluation, the shape the meter and Study already use.
 const evaluate = (fen) => cached('eval', fen, async () => {
@@ -185,6 +218,7 @@ async function readBody(req) {
   return s;
 }
 
+const health = () => ({ version: VERSION, supervised: !!process.env.TABIYA_SUPERVISED, analyst: analyst.status(), opponent: opponent.status() });
 let saving = Promise.resolve();
 const server = http.createServer(async (req, res) => {
   try {
@@ -192,7 +226,22 @@ const server = http.createServer(async (req, res) => {
     if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.host || '')) return send(res, 403, { error: 'Forbidden' });
     const url = new URL(req.url, 'http://localhost');
     const fen = () => { const f = url.searchParams.get('fen') || ''; if (!FEN_RE.test(f)) throw bad('Bad position'); return f; };
+    const sameSite = () => { if (req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) throw Object.assign(new Error('Forbidden'), { status: 403 }); };
     switch (`${req.method} ${url.pathname}`) {
+      case 'GET /api/health': return send(res, 200, health());
+      case 'POST /api/engine/restart': {
+        sameSite();
+        await Promise.all([analyst.restart(), opponent.restart()]);
+        return send(res, 200, health());
+      }
+      case 'POST /api/restart': {
+        // The whole program, to pick up an update. Only when Start Tabiya.command is there to start it again.
+        sameSite();
+        if (!process.env.TABIYA_SUPERVISED) return send(res, 409, { error: 'Tabiya was started by hand, so it cannot restart itself. Stop it and start it again.' });
+        send(res, 200, { ok: true });
+        setTimeout(() => { console.log('Restarting Tabiya…'); server.close(); process.exit(75); }, 150);
+        return;
+      }
       case 'GET /api/masters': return send(res, 200, await masters(fen()));
       case 'GET /api/eval': return send(res, 200, await evaluate(fen()));
       case 'GET /api/analyse': {
@@ -241,6 +290,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
 function start() {
 server.on('error', (e) => { console.error(e.code === 'EADDRINUSE' ? `Tabiya is already running at http://localhost:${PORT}` : e.message); process.exit(1); });
 server.listen(PORT, '127.0.0.1', () => console.log(`Tabiya is running at http://localhost:${PORT}`));
+// Start both engines now: the first move comes quicker, and a missing Stockfish is known before anyone asks for one.
+for (const e of [analyst, opponent]) e.restart().catch((x) => { if (e === analyst) console.log(x.message); });
 process.on('exit', () => { analyst.kill(); opponent.kill(); });
 for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => process.exit(0));
 }

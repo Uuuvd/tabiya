@@ -28,13 +28,59 @@ export const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 export const clean = (s) => s.replace(/[+#]/g, '');
 
 /* ---- server ---- */
-export async function api(path, params) {
+export const VERSION = 2; // must match the server's; a mismatch means the server was started before an update
+const OUTDATED = 'Tabiya was updated, but the program serving this page is still the old one, so it does not know this request. Restart Tabiya.';
+async function call(path, params, init) {
   let r;
-  try { r = await fetch(`/api/${path}?${new URLSearchParams(params)}`); }
-  catch { throw new Error('The Tabiya server has stopped. Open “Start Tabiya.command” again.'); }
-  const j = await r.json();
-  if (!r.ok) throw Object.assign(new Error(j.error), { status: r.status });
+  try { r = await fetch(`/api/${path}${params ? `?${new URLSearchParams(params)}` : ''}`, init); }
+  catch { throw Object.assign(new Error('The Tabiya server has stopped. Open “Start Tabiya.command” again.'), { status: 0, down: true }); }
+  const j = await r.json().catch(() => ({}));
+  // An API route the server does not have: it is older than these pages.
+  if (r.status === 404 || r.status === 405) throw Object.assign(new Error(OUTDATED), { status: r.status, outdated: true });
+  if (!r.ok) throw Object.assign(new Error(j.error || `The server answered ${r.status}.`), { status: r.status });
   return j;
+}
+export const api = (path, params) => call(path, params);
+export const post = (path) => call(path, null, { method: 'POST' });
+export const health = () => call('health').catch((e) => ({ outdated: !!e.outdated, down: !!e.down }));
+export const restartEngine = () => post('engine/restart');
+// The whole program, so an update takes effect. Waits for it to come back, then reloads the page.
+export async function restartApp() {
+  await post('restart');
+  await wait(800);
+  for (let i = 0; i < 40; i++) { const x = await health(); if (x.version) return location.reload(); await wait(500); }
+  throw new Error('Tabiya did not come back. Open “Start Tabiya.command” again.');
+}
+// What to show when Stockfish fails: the reason and the button that fixes it.
+export function engineHelp(e, retry) {
+  const box = h('div', { class: 'stack tight' }), msg = h('p', { class: 'bad' }, e.message);
+  if (e.outdated) {
+    const btn = h('button', { class: 'main', onclick: async () => { btn.disabled = true; try { await restartApp(); } catch (x) { msg.textContent = x.outdated ? 'This copy of Tabiya is too old to restart itself. Close its Terminal window, then double-click “Start Tabiya.command”.' : x.message; } } }, 'Restart Tabiya');
+    box.append(msg, h('div', { class: 'row' }, btn));
+    return box;
+  }
+  const again = h('button', { class: 'main', onclick: async () => {
+    again.disabled = true; again.textContent = 'Restarting Stockfish…';
+    try { await restartEngine(); box.remove(); retry?.(); }
+    catch (x) { msg.textContent = x.message; again.disabled = false; again.textContent = 'Restart engine'; }
+  } }, 'Restart engine');
+  box.append(msg, h('div', { class: 'row' }, again, retry && e.status !== 501 ? h('button', { onclick: () => { box.remove(); retry(); } }, 'Try again') : ''));
+  return box;
+}
+// Once per page load: is the server as new as these pages, and is Stockfish there?
+export async function checkServer() {
+  const x = await health(), b = $('banner');
+  if (x.down) return;
+  const old = x.outdated || x.version !== VERSION;
+  const missing = !old && x.analyst?.missing;
+  if (!old && !missing) { b.hidden = true; return; }
+  const btn = h('button', { onclick: async () => {
+    btn.disabled = true;
+    try { if (old) await restartApp(); else { await restartEngine(); b.hidden = true; } }
+    catch (e) { b.firstChild.textContent = old && e.outdated ? 'This copy of Tabiya is too old to restart itself. Close its Terminal window, then double-click “Start Tabiya.command”.' : e.message; btn.disabled = false; }
+  } }, old ? 'Restart Tabiya' : 'Restart engine');
+  b.replaceChildren(h('span', {}, old ? 'Tabiya was updated while it was running. Restart it to use the new version.' : 'Stockfish was not found, so games, the coach and reviews are off. Install it (brew install stockfish), then restart the engine.'), btn);
+  b.hidden = false;
 }
 export const normal = (pos) => { const k = C.key(pos); return `${k} ${pos.half} ${pos.full}`; };
 const memo = new Map();

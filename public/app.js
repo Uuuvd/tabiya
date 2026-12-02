@@ -1,5 +1,5 @@
 // Routing. Four tabs (Today, Play, Openings, Progress); Study, Drill and Review open from inside them.
-import { h, $, app, load, onRender, status } from './ui.js';
+import { h, $, app, load, onRender, status, checkServer } from './ui.js';
 import { todayView } from './views/today.js';
 import { playView } from './views/play.js';
 import { openingsView, studyView, drillView } from './views/openings.js';
@@ -24,6 +24,7 @@ window.addEventListener('hashchange', () => { scrollTo(0, 0); render(); });
 try {
   await load();
   render();
+  checkServer();
 } catch (e) {
   $('main').replaceChildren(h('h1', {}, 'Could not load your progress'), h('p', { class: 'bad' }, `${e.message} Nothing has been changed. A backup is kept beside it as data/progress.json.bak.`));
 }
